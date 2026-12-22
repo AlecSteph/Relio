@@ -4,6 +4,18 @@ import { FormEvent, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense } from "react";
 
+/** N'accepte qu'un chemin du site : "//site-pirate.com" ou "/\site" renvoient vers "/". */
+function safeNextPath(raw: string | null) {
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) return "/";
+  try {
+    const url = new URL(raw, window.location.origin);
+    if (url.origin !== window.location.origin) return "/";
+    return `${url.pathname}${url.search}${url.hash}`;
+  } catch {
+    return "/";
+  }
+}
+
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -26,8 +38,7 @@ function LoginForm() {
       if (!response.ok) {
         throw new Error(body.error || "Connexion impossible");
       }
-      const next = searchParams.get("next") || "/";
-      router.replace(next.startsWith("/") ? next : "/");
+      router.replace(safeNextPath(searchParams.get("next")));
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erreur inconnue");

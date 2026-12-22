@@ -45,40 +45,58 @@ function safeEqual(left: string, right: string) {
   return diff === 0;
 }
 
-export function verifyAccessCode(candidate: string) {
+/**
+ * La clé de signature dépend aussi de la clé d'accès : changer
+ * SITE_ACCESS_CODE invalide immédiatement toutes les sessions ouvertes.
+ */
+function signingKey() {
+  return `${getAuthSecret()}\u0000${getAccessCode()}`;
+}
+
+export async function verifyAccessCode(candidate: string) {
   const expected = getAccessCode();
-  if (!expected) return false;
-  return safeEqual(candidate.trim(), expected);
+  const secret = getAuthSecret();
+  if (!expected || !secret) return false;
+  // On compare deux empreintes de même longueur : ni le contenu ni la
+  // longueur de la clé ne fuient par le temps de réponse.
+  const [left, right] = await Promise.all([
+    hmac(candidate.trim(), secret),
+    hmac(expected, secret),
+  ]);
+  return safeEqual(left, right);
 }
 
 export async function createSessionToken() {
-  const secret = getAuthSecret();
-  if (!secret) {
-    throw new Error("AUTH_SECRET manquant");
+  if (!isAuthConfigured()) {
+    throw new Error("Authentification non configurée");
   }
   const expiresAt = Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000;
-  const payload = `v1.${expiresAt}`;
-  const signature = await hmac(payload, secret);
+  const payload = `v2.${expiresAt}`;
+  const signature = await hmac(payload, signingKey());
   return `${payload}.${signature}`;
 }
 
 export async function isValidSessionToken(token: string | undefined | null) {
   if (!token || !isAuthConfigured()) return false;
   const parts = token.split(".");
-  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  if (parts.length !== 3 || parts[0] !== "v2") return false;
   const expiresAt = Number(parts[1]);
   if (!Number.isFinite(expiresAt) || Date.now() > expiresAt) return false;
-  const payload = `${parts[0]}.${parts[1]}`;
-  const expected = await hmac(payload, getAuthSecret());
+  const expected = await hmac(`${parts[0]}.${parts[1]}`, signingKey());
   return safeEqual(parts[2], expected);
 }
 
 export function readCookie(header: string | null, name: string) {
   if (!header) return null;
-  const parts = header.split(";");
-  for (const part of parts) {
+  for (const part of header.split(";")) {
     const [key, ...rest] = part.trim().split("=");
-    if (key === name) return decodeURIComponent(rest.join("="));
+    if (key === name) {
+      try {
+        return decodeURIComponent(rest.join("="));
+      } catch {
+        return null;
+      }
+    }
   }
   return null;
 }
