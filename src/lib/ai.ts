@@ -2,6 +2,7 @@ import { fillGuessedEmails, linkedinUrl, makeContact, mergeContacts } from "./co
 import { isEmail } from "./email";
 import { AppError } from "./errors";
 import type { AiSearchResponse, CompanyInfo, Contact, ContactRole } from "./types";
+import type { Country } from "./countries";
 import { asRecord, firstString, normalizeDomain } from "./util";
 import { isWebSearchConfigured, urlKey, webSearch, type WebQuery, type WebResult } from "./web-search";
 
@@ -75,8 +76,9 @@ const DEPARTMENT_KEYWORDS: Record<string, string[]> = {
 };
 
 const JSON_FORMAT = `Réponds uniquement avec un objet JSON, sans texte autour, de cette forme :
-{"company_domain":"acme.fr","people":[{"first_name":"","last_name":"","position":"","category":"recruiter|hr|manager|other","linkedin_url":"","email":"","phone":"","source_url":""}],"generic_emails":[],"phones":[],"careers_url":""}
-Utilise une chaîne vide quand une information est inconnue, et des listes vides si tu ne trouves rien.`;
+{"company_domain":"acme.fr","people":[{"first_name":"","last_name":"","position":"","category":"recruiter|hr|manager|other","linkedin_url":"","email":"","phone":"","location":"","in_target_country":"yes|no|unknown","source_url":""}],"generic_emails":[],"phones":[],"careers_url":""}
+Utilise une chaîne vide quand une information est inconnue, et des listes vides si tu ne trouves rien.
+location est la ville ou le pays où travaille la personne, si c'est écrit. in_target_country vaut yes si elle travaille dans le pays visé, no si c'est clairement ailleurs, unknown sinon (toujours unknown s'il n'y a pas de pays visé).`;
 
 const BROWSE_INSTRUCTIONS = `Tu aides une personne qui cherche un emploi à trouver à qui écrire dans une entreprise.
 
@@ -297,24 +299,31 @@ async function readWithAi(prompt: string, deadline: number): Promise<{ raw: RawR
   throw lastError ?? new AppError("La recherche IA n'est pas configurée.", 503, "config");
 }
 
-function buildQueries(company: string, domain: string | null, department: string): WebQuery[] {
+function buildQueries(company: string, domain: string | null, department: string, country: Country | null): WebQuery[] {
   const keywords = DEPARTMENT_KEYWORDS[department] ?? DEPARTMENT_KEYWORDS.hr;
   const name = `"${company.replace(/"/g, "")}"`;
+  const where = country?.query ? ` ${country.query}` : "";
   const queries: WebQuery[] = keywords.map((keyword, index) => ({
-    query: `${name} ${keyword}`,
+    query: `${name} ${keyword}${where}`,
     // La moitié des requêtes cible LinkedIn, où sont les profils.
     ...(index % 2 === 0 ? { domains: ["linkedin.com"] } : {}),
+    country: country?.tavily ?? null,
   }));
-  queries.push({ query: `${name} recrutement contact équipe RH${domain ? ` ${domain}` : ""}` });
+  queries.push({
+    query: `${name} recrutement contact équipe RH${where}${domain ? ` ${domain}` : ""}`,
+    country: country?.tavily ?? null,
+  });
   return queries.slice(0, 5);
 }
 
 async function searchThenRead(
-  input: { company: string; domain: string | null; department: string },
+  input: { company: string; domain: string | null; department: string; country: Country | null },
   request: string,
   deadline: number,
 ): Promise<Collected | null> {
-  const { results, searches, engines } = await webSearch(buildQueries(input.company, input.domain, input.department));
+  const { results, searches, engines } = await webSearch(
+    buildQueries(input.company, input.domain, input.department, input.country),
+  );
   if (!results.length) return null;
 
   const pages = new Map<string, WebResult>();
@@ -401,12 +410,18 @@ function isPersonalEmail(email: string, first: string, last: string) {
   return (lastName.length >= 2 && local.includes(lastName)) || (firstName.length >= 3 && local.includes(firstName));
 }
 
+/** Retire les personnes clairement basées hors du pays visé, s'il en reste au moins 3 autres. */
+function keepTargetCountry(people: Record<string, unknown>[]) {
+  const inside = people.filter((person) => person.in_target_country !== "no");
+  return inside.length >= 3 || inside.length === people.length ? inside : people;
+}
+
 function toContacts(collected: Collected, company: string): Contact[] {
   const seen = pagesText(collected.pages);
   const people = Array.isArray(collected.report.people) ? collected.report.people : [];
-  return people
-    .map(asRecord)
-    .filter((item): item is Record<string, unknown> => item !== null)
+  return keepTargetCountry(
+    people.map(asRecord).filter((item): item is Record<string, unknown> => item !== null),
+  )
     .flatMap((person) => {
       const first = firstString(person.first_name);
       const last = firstString(person.last_name);
@@ -447,6 +462,8 @@ export async function aiSearch(input: {
   domain: string | null;
   department: string;
   pattern: string | null;
+  /** null : monde entier. */
+  country: Country | null;
 }): Promise<AiSearchResponse> {
   if (!isAiConfigured()) {
     throw new AppError("La recherche IA n'est pas configurée.", 503, "config");
@@ -456,6 +473,9 @@ export async function aiSearch(input: {
   const request = [
     `Entreprise : ${input.company}${input.domain ? ` (site officiel : ${input.domain})` : ""}.`,
     `Personnes recherchées : ${label}.`,
+    input.country?.query
+      ? `Pays visé : ${input.country.label}. Garde d'abord les personnes qui travaillent dans ce pays.`
+      : "Pays visé : aucun (monde entier).",
   ]
     .filter(Boolean)
     .join("\n");

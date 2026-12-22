@@ -52,7 +52,7 @@ Clé Snov : https://app.snov.io → Settings → API (User ID + Secret).
 5. En parallèle : lecture du site (8 pages max, robots.txt respecté) et annuaire officiel (par le SIREN des mentions légales, sinon par le nom ; aucun résultat si le nom est ambigu).
 6. Snov si Hunter manque, échoue, trouve moins de 3 recruteurs, ou en recherche approfondie : profils LinkedIn des RH, adresses génériques, standard.
 
-Si la case IA est cochée, la recherche IA démarre ensuite et ses résultats s’ajoutent à l’écran (20 s à 1 min).
+Si la case IA est cochée, la recherche IA démarre ensuite, sur le pays choisi (France par défaut, les personnes clairement basées ailleurs sont écartées) et ses résultats s’ajoutent à l’écran (20 s à 1 min).
 
 Les contacts sont classés (recruteur → RH → décideur → autre). Le format des emails vient de Hunter, sinon il est déduit des emails trouvés, sinon c'est le plus courant (`prenom.nom@`). Les emails ainsi fabriqués sont marqués « deviné » : vérifie-les avant d'écrire. Chaque contact indique sa source, avec un lien vers la page d'origine.
 
@@ -68,7 +68,7 @@ Une même recherche est gardée 6 h en mémoire (aucun crédit utilisé, rien n'
 - `GET /api/email-verifier?email=marie.martin@capgemini.com` : vérifie l'adresse.
 - `GET /api/enrich?email=…` : LinkedIn, téléphone et poste d'un email connu.
 - `GET /api/prospect-email?hash=…` : email d'un profil Snov.
-- `GET /api/ai-search?company=Acme&domain=acme.fr&department=hr` : recherche IA sur le web.
+- `GET /api/ai-search?company=Acme&domain=acme.fr&department=hr&country=FR` : recherche IA sur le web. `country` : FR par défaut (BE, CH, LU, CA, MA, TN, SN, CI, CM, GB, DE, ES, IT, NL, US, ou WORLD pour le monde entier).
 - `GET /api/account` : crédits Hunter restants.
 
 ## Lancer

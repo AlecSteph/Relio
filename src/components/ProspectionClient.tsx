@@ -11,6 +11,7 @@ import type {
 } from "@/lib/types";
 import { apiGet, downloadCsv, statusLabel, statusTone } from "./api";
 import ContactCard from "./ContactCard";
+import { COUNTRIES, DEFAULT_COUNTRY } from "@/lib/countries";
 
 type Mode = "recruiters" | "finder" | "verifier";
 
@@ -148,6 +149,7 @@ export default function ProspectionClient() {
   const [patches, setPatches] = useState<Record<string, Partial<Contact>>>({});
   const [aiAvailable, setAiAvailable] = useState(false);
   const [useAi, setUseAi] = useState(true);
+  const [country, setCountry] = useState(DEFAULT_COUNTRY);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiResult, setAiResult] = useState<AiSearchResponse | null>(null);
   const [aiError, setAiError] = useState("");
@@ -198,6 +200,7 @@ export default function ProspectionClient() {
       const params = new URLSearchParams({
         company: base.company.name ?? base.company.legal_name ?? base.query,
         department: base.department,
+        country,
       });
       if (base.company.domain) params.set("domain", base.company.domain);
       if (base.company.pattern && base.company.pattern_source !== "common") params.set("pattern", base.company.pattern);
@@ -477,9 +480,21 @@ export default function ProspectionClient() {
                     <span className="font-medium">Recherche IA sur le web</span>
                     <span className="block text-muted">
                       L’IA fouille LinkedIn public, le site, les offres d’emploi et la presse pour trouver les bonnes
-                      personnes, même quand les bases n’ont rien. Gratuit (Exa, Tavily, Groq), prend 20 s à 1 min.
+                      personnes, même quand les bases n’ont rien. Gratuit (Exa, Tavily, Groq), prend 10 à 30 s.
                     </span>
                   </span>
+                </label>
+              )}
+              {aiAvailable && useAi && (
+                <label className="mt-3 block max-w-xs pl-7 text-sm">
+                  <span className="mb-2 block font-medium">Pays des contacts</span>
+                  <select value={country} onChange={(event) => setCountry(event.target.value)} className={input}>
+                    {COUNTRIES.map((item) => (
+                      <option key={item.code} value={item.code}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
                 </label>
               )}
             </>

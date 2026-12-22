@@ -7,7 +7,8 @@ import { asRecord, firstString } from "./util";
  */
 
 export type WebResult = { url: string; title: string; text: string; engine: "exa" | "tavily" };
-export type WebQuery = { query: string; domains?: string[] };
+/** country : nom de pays attendu par Tavily (ex. "france"), pour favoriser ses résultats. */
+export type WebQuery = { query: string; domains?: string[]; country?: string | null };
 
 const TIMEOUT_MS = 15_000;
 const MAX_TEXT = 1200;
@@ -76,18 +77,30 @@ async function exaSearch(key: string, item: WebQuery): Promise<WebResult[]> {
 }
 
 async function tavilySearch(key: string, item: WebQuery): Promise<WebResult[]> {
-  const body = await post(
-    "https://api.tavily.com/search",
-    { Authorization: `Bearer ${key}` },
-    {
-      query: item.query,
-      search_depth: "basic",
-      max_results: 8,
-      ...(item.domains?.length ? { include_domains: item.domains } : {}),
-      include_answer: false,
-      include_raw_content: false,
-    },
-  );
+  const request = (country: string | null | undefined) =>
+    post(
+      "https://api.tavily.com/search",
+      { Authorization: `Bearer ${key}` },
+      {
+        query: item.query,
+        search_depth: "basic",
+        topic: "general",
+        max_results: 8,
+        ...(item.domains?.length ? { include_domains: item.domains } : {}),
+        ...(country ? { country } : {}),
+        include_answer: false,
+        include_raw_content: false,
+      },
+    );
+  let body: Record<string, unknown> | null;
+  try {
+    body = await request(item.country);
+  } catch (error) {
+    // Pays refusé par Tavily : on refait la recherche sans lui.
+    const status = (error as { status?: number }).status;
+    if (!item.country || (status !== 400 && status !== 422)) throw error;
+    body = await request(null);
+  }
   const results = Array.isArray(body?.results) ? body.results.map(asRecord) : [];
   return results.flatMap((result) => {
     const url = firstString(result?.url);
