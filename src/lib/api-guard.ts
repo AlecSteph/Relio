@@ -1,45 +1,26 @@
 import { NextResponse } from "next/server";
-import {
-  getSessionCookieName,
-  isValidSessionToken,
-  readCookie,
-} from "@/lib/auth";
+import { getSessionCookieName, isValidSessionToken, readCookie } from "@/lib/auth";
+import { AppError } from "@/lib/errors";
+import { clientIp, isRateLimited } from "@/lib/rate-limit";
 
-type Bucket = { count: number; resetAt: number };
-
-const buckets = new Map<string, Bucket>();
 const WINDOW_MS = 10 * 60 * 1000;
-const MAX_REQUESTS = 30;
 
-function clientIp(request: Request) {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) return forwarded.split(",")[0]?.trim() || "unknown";
-  return request.headers.get("x-real-ip")?.trim() || "local";
-}
+const LIMITS = {
+  search: 30, // recherches qui consomment des crédits
+  ai: 10, // recherche IA : la plus coûteuse
+  account: 120, // simple lecture du compteur de crédits
+} as const;
 
-export async function guardApi(request: Request) {
-  const token = readCookie(
-    request.headers.get("cookie"),
-    getSessionCookieName(),
-  );
+export async function guardApi(request: Request, scope: keyof typeof LIMITS = "search") {
+  const token = readCookie(request.headers.get("cookie"), getSessionCookieName());
   if (!(await isValidSessionToken(token))) {
     return NextResponse.json(
-      { error: "Connecte-toi pour utiliser ce service." },
+      { error: "Connecte-toi pour utiliser ce service.", code: "unauthenticated" },
       { status: 401 },
     );
   }
 
-  const ip = clientIp(request);
-  const now = Date.now();
-  const current = buckets.get(ip);
-
-  if (!current || now > current.resetAt) {
-    buckets.set(ip, { count: 1, resetAt: now + WINDOW_MS });
-    return null;
-  }
-
-  current.count += 1;
-  if (current.count > MAX_REQUESTS) {
+  if (isRateLimited(scope, clientIp(request), LIMITS[scope], WINDOW_MS)) {
     return NextResponse.json(
       { error: "Trop de recherches. Réessaie dans quelques minutes." },
       { status: 429 },
@@ -49,6 +30,15 @@ export async function guardApi(request: Request) {
   return null;
 }
 
-export function jsonError(message: string, status = 502) {
+export function jsonError(message: string, status = 400) {
   return NextResponse.json({ error: message }, { status });
+}
+
+/** Les détails techniques restent dans les logs serveur, jamais dans la réponse. */
+export function errorResponse(error: unknown, fallback = "Recherche impossible pour le moment.") {
+  if (error instanceof AppError) {
+    return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
+  }
+  console.error("[relio]", error);
+  return NextResponse.json({ error: fallback }, { status: 502 });
 }

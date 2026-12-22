@@ -1,44 +1,29 @@
-import { readFileSync, writeFileSync, mkdirSync } from "fs";
-import { join } from "path";
-import type { SearchResponse } from "./types";
+/**
+ * Cache en mémoire, à durée limitée, pour ne pas repayer une recherche
+ * identique. Rien n'est écrit sur disque : aucune donnée personnelle ne
+ * reste stockée après l'expiration ou le redémarrage du serveur.
+ */
 
-const CACHE_PATH = join(process.cwd(), ".data", "search-cache.json");
+type Entry<T> = { value: T; expiresAt: number };
 
-type CacheFile = Record<string, SearchResponse>;
+const TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_ENTRIES = 200;
+const store = new Map<string, Entry<unknown>>();
 
-function cacheKey(query: string, department: string) {
-  return `${query.trim().toLowerCase()}|${department.trim().toLowerCase()}`;
-}
-
-function readCache(): CacheFile {
-  try {
-    return JSON.parse(readFileSync(CACHE_PATH, "utf8")) as CacheFile;
-  } catch {
-    return {};
+export function getCached<T>(key: string): T | null {
+  const entry = store.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    store.delete(key);
+    return null;
   }
+  return entry.value as T;
 }
 
-export function getCachedSearch(query: string, department = "") {
-  const cache = readCache();
-  return (
-    cache[cacheKey(query, department)] ??
-    cache[cacheKey(query, "")] ??
-    null
-  );
-}
-
-export function saveCachedSearch(
-  query: string,
-  department: string,
-  result: SearchResponse,
-) {
-  if (!result.data.emails?.length) return;
-  try {
-    mkdirSync(join(process.cwd(), ".data"), { recursive: true });
-    const cache = readCache();
-    cache[cacheKey(query, department)] = result;
-    writeFileSync(CACHE_PATH, JSON.stringify(cache, null, 2));
-  } catch {
-    // cache optionnel
+export function setCached<T>(key: string, value: T) {
+  if (store.size >= MAX_ENTRIES) {
+    const oldest = store.keys().next().value;
+    if (oldest !== undefined) store.delete(oldest);
   }
+  store.set(key, { value, expiresAt: Date.now() + TTL_MS });
 }

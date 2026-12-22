@@ -1,16 +1,14 @@
 import { NextResponse } from "next/server";
-import { guardApi, jsonError } from "@/lib/api-guard";
+import { errorResponse, guardApi } from "@/lib/api-guard";
 import { getAccountStatus } from "@/lib/search";
 
 export async function GET(request: Request) {
-  const blocked = await guardApi(request);
+  const blocked = await guardApi(request, "account");
   if (blocked) return blocked;
 
   try {
-    const result = await getAccountStatus();
-    return NextResponse.json(result);
+    return NextResponse.json(await getAccountStatus());
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Statut indisponible";
-    return jsonError(message, 502);
+    return errorResponse(error, "Statut indisponible.");
   }
 }

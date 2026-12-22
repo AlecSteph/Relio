@@ -1,82 +1,95 @@
-import type { ProspectEmail, SearchResult } from "./types";
+import { AppError, QUOTA_PATTERN } from "./errors";
+import { asRecord, firstString, sleep } from "./util";
+
+/**
+ * Client Snov.io limité aux endpoints v2 documentés sur https://snov.io/api.
+ * Chaque recherche est une tâche asynchrone : on la démarre, puis on interroge
+ * son résultat jusqu'à ce que le statut ne soit plus « in progress ».
+ */
 
 const SNOV_BASE = "https://api.snov.io";
+const REQUEST_TIMEOUT_MS = 20_000;
+const POLL_BUDGET_MS = 20_000;
 
+/** Intitulés envoyés au filtre positions[] (10 au maximum). */
 const DEPARTMENT_POSITIONS: Record<string, string[]> = {
-  hr: ["HR", "Human Resources", "Recruiter", "Talent Acquisition", "People"],
-  executive: ["CEO", "CTO", "CFO", "COO", "Founder", "Director", "President"],
-  sales: ["Sales", "Account Executive", "Business Development", "Account Manager"],
-  marketing: ["Marketing", "Growth", "Brand", "Content"],
-  it: ["IT", "Engineer", "Developer", "Software", "CTO"],
-  finance: ["Finance", "Accountant", "Controller", "CFO"],
-  support: ["Support", "Customer Success", "Customer Service"],
+  hr: [
+    "Talent Acquisition",
+    "Recruiter",
+    "Recruteur",
+    "Chargé de recrutement",
+    "Human Resources",
+    "Ressources Humaines",
+    "HR Manager",
+    "DRH",
+    "HR Business Partner",
+    "People",
+  ],
+  executive: ["CEO", "Founder", "Fondateur", "Directeur Général", "Président", "Managing Director", "COO", "Gérant"],
+  management: ["Manager", "Head of", "Directeur", "Director", "Responsable"],
+  sales: ["Sales", "Business Developer", "Account Executive", "Account Manager", "Commercial"],
+  marketing: ["Marketing", "Growth", "Brand", "Communication"],
+  communication: ["Communication", "PR", "Relations presse"],
+  it: ["CTO", "Engineering Manager", "Developer", "Software Engineer", "IT"],
+  finance: ["CFO", "Finance", "Contrôleur de gestion", "Comptable", "Accountant"],
+  operations: ["Operations", "Opérations", "Supply Chain", "Logistique"],
+  support: ["Customer Success", "Support", "Service client"],
 };
 
 type TokenCache = { token: string; expiresAt: number };
-
 let tokenCache: TokenCache | null = null;
 
 export function isSnovConfigured() {
-  return Boolean(
-    process.env.SNOV_CLIENT_ID?.trim() && process.env.SNOV_CLIENT_SECRET?.trim(),
-  );
+  return Boolean(process.env.SNOV_CLIENT_ID?.trim() && process.env.SNOV_CLIENT_SECRET?.trim());
 }
 
-function looksLikeDomain(value: string) {
-  return value.includes(".") && !value.includes(" ");
-}
-
-function sleep(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function snovErrorMessage(body: unknown, fallback: string) {
-  if (!body || typeof body !== "object") return fallback;
-  const record = body as Record<string, unknown>;
+function snovMessage(body: unknown) {
+  const record = asRecord(body);
+  if (!record) return "";
   const errors = record.errors;
-  if (Array.isArray(errors) && errors[0]) {
+  if (typeof errors === "string") return errors;
+  if (Array.isArray(errors)) {
     const first = errors[0];
     if (typeof first === "string") return first;
-    if (first && typeof first === "object") {
-      const item = first as Record<string, unknown>;
-      if (typeof item.message === "string") return item.message;
-      if (typeof item.details === "string") return item.details;
-      if (typeof item.title === "string") return item.title;
-    }
+    const item = asRecord(first);
+    return firstString(item?.message, item?.details, item?.title) ?? "";
   }
-  if (errors && typeof errors === "object" && !Array.isArray(errors)) {
-    const item = errors as Record<string, unknown>;
-    if (typeof item.title === "string") return item.title;
-    if (typeof item.message === "string") return item.message;
-  }
-  if (typeof record.message === "string") return record.message;
-  if (typeof record.error === "string") return record.error;
-  return fallback;
+  const item = asRecord(errors);
+  return firstString(item?.title, item?.message, record.message, record.error, record.status) ?? "";
 }
 
-export function isQuotaOrPlanError(message: string) {
-  return /limit|billing|credit|quota|forfait|permission|plan/i.test(message);
+function toSnovError(status: number, body: unknown) {
+  const message = snovMessage(body);
+  console.error(`[relio] Snov ${status}: ${message}`);
+  if (status === 402 || status === 429 || QUOTA_PATTERN.test(message)) {
+    return new AppError("Crédits Snov.io épuisés pour cette période.", 429, "quota");
+  }
+  if (status === 401 || status === 403) {
+    return new AppError("La clé Snov.io est refusée. Vérifie la configuration.", 502, "config");
+  }
+  return new AppError("Snov.io ne répond pas correctement. Réessaie plus tard.", 502, "upstream");
 }
 
-function frenchSnovError(message: string) {
-  if (isQuotaOrPlanError(message)) {
-    return "Crédits Snov.io épuisés pour cette période. Attends le renouvellement, ou envoie une clé Apollo.io pour continuer.";
+async function rawFetch(url: string, init: RequestInit) {
+  try {
+    return await fetch(url, { ...init, cache: "no-store", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  } catch (error) {
+    console.error("[relio] Snov injoignable", error);
+    throw new AppError("Snov.io ne répond pas. Réessaie dans un instant.", 504, "timeout");
   }
-  return message;
 }
 
 async function getAccessToken() {
-  if (tokenCache && Date.now() < tokenCache.expiresAt) {
-    return tokenCache.token;
-  }
+  if (tokenCache && Date.now() < tokenCache.expiresAt) return tokenCache.token;
 
   const clientId = process.env.SNOV_CLIENT_ID?.trim();
   const clientSecret = process.env.SNOV_CLIENT_SECRET?.trim();
   if (!clientId || !clientSecret) {
-    throw new Error("SNOV_CLIENT_ID / SNOV_CLIENT_SECRET manquants dans .env.local");
+    console.error("[relio] SNOV_CLIENT_ID / SNOV_CLIENT_SECRET manquants");
+    throw new AppError("Service mal configuré : Snov.io n'est pas disponible.", 503, "config");
   }
 
-  const response = await fetch(`${SNOV_BASE}/v1/oauth/access_token`, {
+  const response = await rawFetch(`${SNOV_BASE}/v1/oauth/access_token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
@@ -84,344 +97,224 @@ async function getAccessToken() {
       client_id: clientId,
       client_secret: clientSecret,
     }),
-    cache: "no-store",
   });
-
   const body = await response.json().catch(() => ({}));
-  if (!response.ok || !body?.access_token) {
-    throw new Error(snovErrorMessage(body, "Impossible de se connecter à Snov.io"));
-  }
+  const token = firstString(asRecord(body)?.access_token);
+  if (!response.ok || !token) throw toSnovError(response.status || 502, body);
 
-  const expiresIn = Number(body.expires_in) || 3600;
-  tokenCache = {
-    token: body.access_token as string,
-    expiresAt: Date.now() + (expiresIn - 60) * 1000,
-  };
-  return tokenCache.token;
+  const expiresIn = Number(asRecord(body)?.expires_in) || 3600;
+  tokenCache = { token, expiresAt: Date.now() + Math.max(expiresIn - 60, 60) * 1000 };
+  return token;
 }
 
-async function snovFetch(path: string, init: RequestInit = {}) {
+function snovUrl(pathOrUrl: string) {
+  // On ne suit que des liens vers l'API Snov elle-même.
+  if (pathOrUrl.startsWith(`${SNOV_BASE}/`)) return pathOrUrl;
+  if (pathOrUrl.startsWith("/")) return `${SNOV_BASE}${pathOrUrl}`;
+  throw new AppError("Réponse Snov.io inattendue.", 502, "upstream");
+}
+
+async function snovCall(
+  method: "GET" | "POST",
+  pathOrUrl: string,
+  payload?: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
   const token = await getAccessToken();
-  const response = await fetch(`${SNOV_BASE}${path}`, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(init.headers ?? {}),
-    },
-    cache: "no-store",
-  });
-  const body = await response.json().catch(() => ({}));
-  return { response, body };
-}
+  const url = snovUrl(pathOrUrl);
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: "application/json" };
 
-async function snovPostJson(path: string, payload: Record<string, unknown>) {
-  let { response, body } = await snovFetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+  let response = await rawFetch(url, {
+    method,
+    headers: payload ? { ...headers, "Content-Type": "application/json" } : headers,
+    body: payload ? JSON.stringify(payload) : undefined,
   });
 
-  if (response.status === 400 || response.status === 404 || response.status === 415) {
+  // Certains endpoints Snov n'acceptent que le format formulaire (positions[]=…).
+  if (payload && (response.status === 400 || response.status === 415 || response.status === 422)) {
     const form = new URLSearchParams();
     for (const [key, value] of Object.entries(payload)) {
       if (Array.isArray(value)) {
         for (const item of value) form.append(`${key}[]`, String(item));
-      } else if (value != null && typeof value !== "object") {
+      } else if (value !== undefined && value !== null && typeof value !== "object") {
         form.set(key, String(value));
       }
     }
-    ({ response, body } = await snovFetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    response = await rawFetch(url, {
+      method,
+      headers: { ...headers, "Content-Type": "application/x-www-form-urlencoded" },
       body: form,
-    }));
+    });
   }
 
-  if (!response.ok) {
-    throw new Error(frenchSnovError(snovErrorMessage(body, "Erreur Snov.io")));
-  }
-
-  return body as Record<string, unknown>;
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) throw toSnovError(response.status, body);
+  return body;
 }
 
-async function snovPostForm(path: string, payload: Record<string, string | number>) {
-  const token = await getAccessToken();
-  const form = new URLSearchParams();
-  form.set("access_token", token);
-  for (const [key, value] of Object.entries(payload)) {
-    form.set(key, String(value));
-  }
-  const { response, body } = await snovFetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: form,
-  });
-  if (!response.ok) {
-    throw new Error(frenchSnovError(snovErrorMessage(body, "Erreur Snov.io")));
-  }
-  return body as Record<string, unknown>;
+function taskStatus(body: Record<string, unknown>) {
+  return String(body.status ?? asRecord(body.meta)?.status ?? "").toLowerCase();
 }
 
-async function snovGet(path: string) {
-  const { response, body } = await snovFetch(path);
-  if (!response.ok) {
-    throw new Error(frenchSnovError(snovErrorMessage(body, "Erreur Snov.io")));
-  }
-  return body as Record<string, unknown>;
+function isPending(status: string) {
+  return /progress|pending|processing|started|queued/.test(status);
 }
 
-function extractHash(body: Record<string, unknown>) {
-  const meta = asRecord(body.meta);
-  const links = asRecord(body.links);
-  const fromLink = firstString(links?.result);
-  const fromUrl = fromLink?.includes("/result/")
-    ? fromLink.split("/result/").pop()
-    : null;
-  return firstString(body.task_hash, body.hash, body.taskHash, meta?.task_hash, fromUrl);
-}
-
-function extractResultPath(body: Record<string, unknown>, fallbackPath: string, hash: string) {
-  const links = asRecord(body.links);
-  const result = firstString(links?.result);
-  if (result?.startsWith("https://api.snov.io")) {
-    return result.replace("https://api.snov.io", "");
-  }
-  return `${fallbackPath}/${encodeURIComponent(hash)}`;
-}
-
-function isPending(body: Record<string, unknown>) {
-  const meta = asRecord(body.meta);
-  const status = String(body.status ?? meta?.status ?? "").toLowerCase();
-  return (
-    status === "in_progress" ||
-    status === "pending" ||
-    status === "processing" ||
-    status === "started"
+function taskHash(body: Record<string, unknown>) {
+  return firstString(
+    asRecord(body.meta)?.task_hash,
+    asRecord(body.data)?.task_hash,
+    body.task_hash,
   );
 }
 
-async function pollResult(path: string) {
-  for (let attempt = 0; attempt < 20; attempt++) {
-    await sleep(attempt === 0 ? 800 : 1500);
-    let body: Record<string, unknown>;
-    try {
-      body = await snovGet(path);
-    } catch (error) {
-      if (error instanceof Error && isQuotaOrPlanError(error.message)) throw error;
-      continue;
+/** Démarre une tâche Snov et attend son résultat. */
+async function runTask(
+  startPath: string,
+  payload: Record<string, unknown>,
+  resultPath: (hash: string) => string,
+) {
+  const started = await snovCall("POST", startPath, payload);
+  const hash = taskHash(started);
+  if (!hash) return started;
+
+  const link = firstString(asRecord(started.links)?.result);
+  const pollUrl = link?.startsWith(`${SNOV_BASE}/`) ? link : resultPath(hash);
+  const deadline = Date.now() + POLL_BUDGET_MS;
+  let delay = 800;
+
+  while (Date.now() < deadline) {
+    await sleep(delay);
+    delay = Math.min(delay + 400, 2000);
+    const body = await snovCall("GET", pollUrl);
+    const status = taskStatus(body);
+    if (status.includes("not_enough_credits")) {
+      throw new AppError("Crédits Snov.io épuisés pour cette période.", 429, "quota");
     }
-    if (collectEmails(body, "").length > 0) return body;
-    if (isPending(body)) continue;
-    const data = body.data;
-    if (Array.isArray(data) && data.length === 0 && attempt < 12) continue;
-    return body;
+    if (!isPending(status)) return body;
   }
-
-  throw new Error("Snov.io met trop de temps à répondre");
+  throw new AppError("Snov.io met trop de temps à répondre. Réessaie dans un instant.", 504, "timeout");
 }
 
-async function startAndWait(startPath: string, resultPath: string, payload: Record<string, unknown>) {
-  const domain = typeof payload.domain === "string" ? payload.domain : "";
-  const pathWithDomain =
-    domain && !startPath.includes("?")
-      ? `${startPath}?domain=${encodeURIComponent(domain)}`
-      : startPath;
-  const started = await snovPostJson(pathWithDomain, payload);
-  const hash = extractHash(started);
-  if (hash) {
-    return pollResult(extractResultPath(started, resultPath, hash));
-  }
-  return started;
+function dataList(body: Record<string, unknown>): Record<string, unknown>[] {
+  const data = body.data;
+  const list = Array.isArray(data) ? data : Array.isArray(asRecord(data)?.prospects) ? (asRecord(data)?.prospects as unknown[]) : [];
+  return list.map(asRecord).filter((item): item is Record<string, unknown> => item !== null);
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
+const SAFE_HASH = /^[A-Za-z0-9_-]{6,200}$/;
+
+function hashFromStartLink(link: string | null) {
+  if (!link) return null;
+  const last = link.split("?")[0]?.split("/").filter(Boolean).pop() ?? null;
+  return last && SAFE_HASH.test(last) ? last : null;
 }
 
-function firstString(...values: unknown[]) {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return null;
+export function isValidSnovHash(hash: string) {
+  return SAFE_HASH.test(hash);
 }
 
-function pickEmailValue(item: Record<string, unknown>) {
-  if (typeof item.email === "string") return item.email;
-  if (typeof item.value === "string") return item.value;
-  const emails = item.emails;
-  if (Array.isArray(emails) && emails[0]) {
-    if (typeof emails[0] === "string") return emails[0];
-    const first = asRecord(emails[0]);
-    if (first) return firstString(first.email, first.value);
-  }
-  return null;
-}
+export type SnovProspect = {
+  first_name: string | null;
+  last_name: string | null;
+  position: string | null;
+  source_page: string | null;
+  email_hash: string | null;
+};
 
-function toProspect(item: unknown, department: string): ProspectEmail | null {
-  if (typeof item === "string" && item.includes("@")) {
-    return {
-      value: item,
-      type: null,
-      confidence: 0,
-      first_name: null,
-      last_name: null,
-      position: null,
-      department: department || null,
-      phone_number: null,
-    };
-  }
-  const record = asRecord(item);
-  if (!record) return null;
-  const value = pickEmailValue(record);
-  if (!value) return null;
-
-  const confidenceRaw = record.confidence ?? record.score;
-  const confidence =
-    typeof confidenceRaw === "number" ? confidenceRaw : Number(confidenceRaw) || 0;
-
-  return {
-    value,
-    type: firstString(record.type) ?? "personal",
-    confidence,
-    first_name: firstString(record.first_name, record.firstName),
-    last_name: firstString(record.last_name, record.lastName),
-    position: firstString(record.position, record.title, record.job),
-    department: firstString(record.department) ?? (department || null),
-    phone_number: firstString(
-      record.phone_number,
-      record.phone,
-      record.phoneNumber,
-    ),
-  };
-}
-
-function collectEmails(body: Record<string, unknown>, department: string) {
-  const buckets: unknown[] = [];
-  const data = asRecord(body.data) ?? body;
-  for (const key of ["emails", "prospects", "items", "result", "rows"]) {
-    const list = (data as Record<string, unknown>)[key] ?? body[key];
-    if (Array.isArray(list)) buckets.push(...list);
-  }
-  if (Array.isArray(body.data)) buckets.push(...body.data);
-
-  const seen = new Set<string>();
-  const emails: ProspectEmail[] = [];
-  for (const item of buckets) {
-    const prospect = toProspect(item, department);
-    if (!prospect || seen.has(prospect.value.toLowerCase())) continue;
-    seen.add(prospect.value.toLowerCase());
-    emails.push(prospect);
-  }
-  return emails.slice(0, 10);
-}
-
-async function resolveDomain(query: string) {
-  const trimmed = query.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-  if (looksLikeDomain(trimmed)) {
-    return { domain: trimmed, organization: "" };
-  }
-  if (trimmed.includes(" ")) {
-    throw new Error(
-      "Entre le site de l’entreprise (ex. thalesgroup.com), pas seulement le nom.",
-    );
-  }
-  return { domain: `${trimmed.toLowerCase()}.com`, organization: trimmed };
-}
-
-async function searchProspects(domain: string, department: string) {
-  const payload: Record<string, unknown> = { domain };
+/** Profils (sans email) d'un domaine, filtrés par intitulé de poste. 1 crédit. */
+export async function snovProspects(domain: string, department: string): Promise<SnovProspect[]> {
   const positions = DEPARTMENT_POSITIONS[department];
-  if (positions) payload.positions = positions;
+  const payload: Record<string, unknown> = { domain, page: 1 };
+  if (positions) payload.positions = positions.slice(0, 10);
 
-  return startAndWait(
-    "/v2/domain-search/prospects/start",
-    "/v2/domain-search/prospects/result",
+  const body = await runTask(
+    `/v2/domain-search/prospects/start?domain=${encodeURIComponent(domain)}`,
     payload,
+    (hash) => `/v2/domain-search/prospects/result/${encodeURIComponent(hash)}`,
   );
+
+  return dataList(body).map((item) => ({
+    first_name: firstString(item.first_name),
+    last_name: firstString(item.last_name),
+    position: firstString(item.position),
+    source_page: firstString(item.source_page),
+    email_hash: hashFromStartLink(firstString(item.search_emails_start)),
+  }));
 }
 
-async function searchDomainEmails(domain: string) {
-  try {
-    const v1 = await snovPostForm("/v1/get-domain-emails-with-info", {
-      domain,
-      type: "all",
-      limit: 10,
-    });
-    if (collectEmails(v1, "").length > 0) return v1;
-  } catch {
-    // v2 ci-dessous
-  }
-
-  try {
-    const sync = await snovPostJson("/v2/domain-emails-with-info/", {
-      domain,
-      type: "all",
-      limit: 10,
-      lastId: 0,
-    });
-    if (collectEmails(sync, "").length > 0) return sync;
-  } catch {
-    // API async ci-dessous
-  }
-
-  return startAndWait(
-    "/v2/domain-search/domain-emails/start",
-    "/v2/domain-search/domain-emails/result",
-    { domain, type: "all", limit: 10 },
+/** Emails d'un profil trouvé par snovProspects. 1 crédit si un email est trouvé. */
+export async function snovProspectEmails(hash: string) {
+  if (!isValidSnovHash(hash)) throw new AppError("Identifiant de profil invalide.", 400, "bad_input");
+  const body = await runTask(
+    `/v2/domain-search/prospects/search-emails/start/${encodeURIComponent(hash)}`,
+    {},
+    (task) => `/v2/domain-search/prospects/search-emails/result/${encodeURIComponent(task)}`,
   );
+  const data = asRecord(body.data);
+  const emails = Array.isArray(data?.emails) ? data.emails : [];
+  return emails
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => item !== null)
+    .flatMap((item) => {
+      const email = firstString(item.email);
+      return email ? [{ email, status: firstString(item.smtp_status) }] : [];
+    });
 }
 
-export async function snovSearch(query: string, department = ""): Promise<SearchResult> {
-  const { domain, organization } = await resolveDomain(query);
+/** Adresses génériques (jobs@, rh@, contact@…). 1 crédit. */
+export async function snovGenericContacts(domain: string) {
+  const body = await runTask(
+    `/v2/domain-search/generic-contacts/start?domain=${encodeURIComponent(domain)}`,
+    { domain },
+    (hash) => `/v2/domain-search/generic-contacts/result/${encodeURIComponent(hash)}`,
+  );
+  return dataList(body).flatMap((item) => {
+    const email = firstString(item.email);
+    return email ? [email] : [];
+  });
+}
 
-  let raw: Record<string, unknown> = {};
-  let emails: ProspectEmail[] = [];
-
-  try {
-    raw = await searchDomainEmails(domain);
-    emails = collectEmails(raw, department);
-  } catch (error) {
-    if (error instanceof Error && isQuotaOrPlanError(error.message)) throw error;
-    emails = [];
-  }
-
-  if (emails.length === 0) {
-    try {
-      const prospects = await searchProspects(domain, department);
-      const fromProspects = collectEmails(prospects, department);
-      if (fromProspects.length > 0) {
-        raw = prospects;
-        emails = fromProspects;
-      }
-    } catch (error) {
-      if (emails.length === 0 && error instanceof Error && isQuotaOrPlanError(error.message)) {
-        throw error;
-      }
-    }
-  }
-
-  const companyData = asRecord(raw.data) ?? raw;
-
+/** Fiche entreprise, dont le standard (hq_phone). 1 crédit, rien si vide. */
+export async function snovCompanyInfo(domain: string) {
+  const body = await runTask(
+    `/v2/domain-search/start?domain=${encodeURIComponent(domain)}`,
+    { domain },
+    (hash) => `/v2/domain-search/result/${encodeURIComponent(hash)}`,
+  );
+  const data = asRecord(body.data) ?? {};
   return {
-    organization:
-      firstString(
-        companyData.companyName,
-        companyData.company_name,
-        companyData.name,
-        companyData.company,
-        organization,
-      ) ?? undefined,
-    domain: firstString(companyData.domain, domain) ?? domain,
-    pattern: firstString(companyData.pattern, companyData.emailPattern) ?? undefined,
-    company_phones: [
-      ...new Set(
-        [firstString(companyData.phone, companyData.phone_number)].filter(
-          (value): value is string => Boolean(value),
-        ),
-      ),
-    ],
-    emails,
+    name: firstString(data.company_name),
+    phone: firstString(data.hq_phone),
+    industry: firstString(data.industry),
+    size: firstString(data.size),
+    city: firstString(data.city),
+    website: firstString(data.website),
   };
+}
+
+/** Domaine d'une entreprise à partir de son nom. 1 crédit si trouvé. */
+export async function snovDomainByName(name: string) {
+  const body = await runTask(
+    "/v2/company-domain-by-name/start",
+    { names: [name] },
+    (hash) => `/v2/company-domain-by-name/result?task_hash=${encodeURIComponent(hash)}`,
+  );
+  const first = dataList(body)[0];
+  return firstString(asRecord(first?.result)?.domain);
+}
+
+/** Email d'une personne (prénom + nom + domaine). 1 crédit si trouvé. */
+export async function snovEmailByName(firstName: string, lastName: string, domain: string) {
+  const body = await runTask(
+    "/v2/emails-by-domain-by-name/start",
+    { rows: [{ first_name: firstName, last_name: lastName, domain }] },
+    (hash) => `/v2/emails-by-domain-by-name/result?task_hash=${encodeURIComponent(hash)}`,
+  );
+  const first = dataList(body)[0];
+  const results = Array.isArray(first?.result) ? first.result : [];
+  const best = results
+    .map(asRecord)
+    .find((item) => item && firstString(item.email) && item.smtp_status !== "not_valid");
+  if (!best) return null;
+  return { email: firstString(best.email) as string, status: firstString(best.smtp_status) };
 }

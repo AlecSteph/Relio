@@ -1,23 +1,21 @@
 import { NextResponse } from "next/server";
-import { guardApi, jsonError } from "@/lib/api-guard";
-import { HunterError } from "@/lib/hunter";
+import { errorResponse, guardApi, jsonError } from "@/lib/api-guard";
+import { isEmail } from "@/lib/email";
 import { verifyEmail } from "@/lib/search";
 
+export const maxDuration = 60;
+
+/** GET /api/email-verifier?email=marie.martin@capgemini.com */
 export async function GET(request: Request) {
   const blocked = await guardApi(request);
   if (blocked) return blocked;
 
   const email = new URL(request.url).searchParams.get("email")?.trim() ?? "";
-  if (!email || !email.includes("@")) {
-    return jsonError("Email requis", 400);
-  }
+  if (!isEmail(email)) return jsonError("Entre un email complet.");
 
   try {
-    const result = await verifyEmail(email);
-    return NextResponse.json({ source: "hunter", data: result });
+    return NextResponse.json({ data: await verifyEmail(email) });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Vérification impossible";
-    const status = error instanceof HunterError ? error.status : 502;
-    return jsonError(message, status);
+    return errorResponse(error, "Vérification impossible pour le moment.");
   }
 }
