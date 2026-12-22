@@ -10,7 +10,7 @@ Cinq sources, combinées et dédoublonnées :
 | Annuaire des Entreprises (data.gouv.fr) | gratuit, sans clé | nom légal, SIREN, adresse, effectif, dirigeants (entreprises françaises) |
 | Hunter.io | crédits | emails nominatifs vérifiés, format des emails, LinkedIn, téléphone |
 | Snov.io | crédits | profils RH avec LinkedIn, adresses génériques, standard |
-| Recherche IA (Groq + recherche web, Gemini en secours) | gratuit avec Groq, avec quotas | personnes trouvées sur LinkedIn public, offres d'emploi, presse, avec la source |
+| Recherche IA (Exa et Tavily cherchent, Groq lit les résultats) | gratuit, avec quotas | personnes trouvées sur LinkedIn public, offres d'emploi, presse, avec la source |
 
 Sans aucune clé API, le site fonctionne déjà avec les deux sources gratuites.
 
@@ -22,8 +22,10 @@ Dans `.env.local` (jamais commité) ou dans les variables du projet Vercel :
 HUNTER_API_KEY=
 SNOV_CLIENT_ID=
 SNOV_CLIENT_SECRET=
-GEMINI_API_KEY=
 GROQ_API_KEY=
+EXA_API_KEY=
+TAVILY_API_KEY=
+GEMINI_API_KEY=
 SITE_ACCESS_CODE=
 AUTH_SECRET=
 # optionnel : contacts par appel Hunter (10 sur le plan gratuit, jusqu'à 100 en payant)
@@ -33,7 +35,9 @@ HUNTER_LIMIT=10
 - `SITE_ACCESS_CODE` : la clé d'accès demandée sur `/login`. Prends au moins 20 caractères aléatoires. **La changer déconnecte immédiatement tout le monde.**
 - `AUTH_SECRET` : signe les sessions. Génère-le avec `openssl rand -hex 32`. Ne le publie jamais.
 - Hunter, Snov, Gemini et Groq sont optionnels. Plus il y en a, plus la recherche trouve.
-- `GROQ_API_KEY` active la case « Recherche IA sur le web » : gpt-oss-120b chez Groq avec sa recherche web, gratuit (quotas visibles sur console.groq.com → Limits). Clé : https://console.groq.com/keys.
+- `GROQ_API_KEY` active la case « Recherche IA sur le web ». Groq lit les résultats de recherche et en tire les personnes. Gratuit : 200 000 jetons par jour et par modèle ; quand un modèle est épuisé, le suivant prend le relais (gpt-oss-120b, gpt-oss-20b, qwen). Clé : https://console.groq.com/keys.
+- `EXA_API_KEY` et `TAVILY_API_KEY` : les moteurs de recherche gratuits qui alimentent l'IA (environ 2 500 recherches par mois chez Exa, 1 000 chez Tavily ; une recherche d'entreprise en lance 5 par moteur). Clés : https://dashboard.exa.ai/api-keys et https://app.tavily.com. Chaque personne retenue est vérifiée : sa page doit faire partie des résultats et contenir son nom ; un email ou un téléphone n'est gardé que s'il figure dans une page.
+- Sans Exa ni Tavily, Groq cherche lui-même sur le web, mais une seule recherche vide presque son quota du jour.
 - `GEMINI_API_KEY` (secours) : Gemini avec la recherche Google. Attention : sur les comptes récents, la recherche Google de Gemini n'est pas gratuite (réponse 429 tant que la facturation n'est pas activée sur aistudio.google.com).
 - `GEMINI_MODEL` / `GROQ_MODEL` (optionnels) changent le modèle si celui par défaut est retiré.
 

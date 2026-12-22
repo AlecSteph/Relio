@@ -477,7 +477,7 @@ export default function ProspectionClient() {
                     <span className="font-medium">Recherche IA sur le web</span>
                     <span className="block text-muted">
                       L’IA fouille LinkedIn public, le site, les offres d’emploi et la presse pour trouver les bonnes
-                      personnes, même quand les bases n’ont rien. Gratuit (Groq), prend 20 s à 1 min.
+                      personnes, même quand les bases n’ont rien. Gratuit (Exa, Tavily, Groq), prend 20 s à 1 min.
                     </span>
                   </span>
                 </label>
@@ -659,7 +659,7 @@ export default function ProspectionClient() {
             )}
             {aiResult && !aiLoading && (
               <p className="rounded-2xl border border-line bg-paper px-4 py-3 text-sm text-muted">
-                Recherche IA ({aiResult.provider === "groq" ? "Groq" : "Gemini"}) terminée : {aiResult.contacts.length}{" "}
+                Recherche IA ({aiResult.provider}) terminée : {aiResult.contacts.length}{" "}
                 {aiResult.contacts.length > 1 ? "personnes trouvées" : "personne trouvée"} sur le web
                 {aiResult.searches_used ? ` (${aiResult.searches_used} recherches)` : ""}. Chaque contact IA a un lien
                 « Source » : l’IA peut se tromper, vérifie le profil avant d’écrire.
