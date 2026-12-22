@@ -122,9 +122,6 @@ export type ProspectEmailResult = {
   emails: { email: string; status: string | null }[];
 };
 
-/** gemini : Google Gemini + recherche Google ; groq : Groq Compound + recherche web. Gratuits. */
-export type AiProvider = "gemini" | "groq";
-
 export type AiSearchResponse = {
   contacts: Contact[];
   generic_emails: GenericEmail[];
@@ -133,7 +130,8 @@ export type AiSearchResponse = {
   domain: string | null;
   sources: string[];
   searches_used: number;
-  provider: AiProvider;
+  /** Ce qui a cherché, par exemple « Exa + Tavily + Groq puis Groq (recherche web) ». */
+  provider: string;
 };
 
 export type AccountStatus = {
